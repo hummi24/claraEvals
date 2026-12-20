@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Secrets (Ollama Cloud / LangSmith / Phoenix API keys) - see .env.example
+.env
