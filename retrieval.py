@@ -43,10 +43,10 @@ import chromadb
 import numpy as np
 from dotenv import load_dotenv
 from langchain_huggingface import HuggingFaceEmbeddings
-from langchain_ollama import ChatOllama
+from langchain_openai import ChatOpenAI
 from langgraph.graph import END, START, StateGraph
 
-# Loads .env into os.environ if present (OLLAMA_API_KEY, LANGSMITH_* vars).
+# Loads .env into os.environ if present (AZURE_OPENAI_*, LANGSMITH_* vars).
 # LangSmith tracing itself needs no code beyond this: once LANGSMITH_TRACING,
 # LANGSMITH_API_KEY, etc. are set, LangChain/LangGraph trace automatically -
 # see README "Tracing" section for setup.
@@ -97,17 +97,10 @@ MAX_HISTORY_MESSAGES = 2 * MAX_QUESTIONS_PER_SESSION
 # changes, since this number is only valid for those.
 SCOPE_DISTANCE_THRESHOLD = 0.95
 
-# LLM used to write the final answer: an Ollama Cloud model ("-cloud"
-# suffix), reached directly over HTTPS at ollama.com with OLLAMA_API_KEY as
-# a bearer token - not through a local `ollama serve` daemon. This is what
-# makes the app deployable to a host like Streamlit Community Cloud, which
-# only runs the Streamlit process itself and can't also run a local Ollama
-# daemon alongside it. Requires OLLAMA_API_KEY in .env (see .env.example) -
-# create one at https://ollama.com/settings/keys. Swapping providers
-# entirely (e.g. Azure, Anthropic) later only means changing get_llm()
-# below - everything else in the graph stays the same.
-OLLAMA_MODEL = "gpt-oss:120b-cloud"
-OLLAMA_CLOUD_URL = "https://ollama.com"
+# Chat LLM: an existing Azure OpenAI deployment reached through Azure's
+# OpenAI-compatible v1 endpoint. Requires AZURE_OPENAI_API_KEY,
+# AZURE_OPENAI_ENDPOINT, and AZURE_OPENAI_DEPLOYMENT in .env (see .env.example).
+# Swapping providers later still only means changing get_llm().
 
 
 # --- 1. State ----------------------------------------------------------------
@@ -154,19 +147,19 @@ def get_embedder() -> HuggingFaceEmbeddings:
     return _embedder
 
 
-def get_llm() -> ChatOllama:
-    """Connect directly to Ollama Cloud over HTTPS, running OLLAMA_MODEL.
+def get_llm() -> ChatOpenAI:
+    """Connect to the Azure OpenAI deployment named in AZURE_OPENAI_DEPLOYMENT,
+    through Azure's OpenAI-compatible v1 endpoint (AZURE_OPENAI_ENDPOINT).
 
     This is the one place that knows which LLM backend we're using. To move
-    to a hosted provider (e.g. Azure OpenAI) later, only this function needs
-    to change - swap ChatOllama for that provider's chat model class.
+    to a different provider later, only this function needs to change.
     """
     global _llm
     if _llm is None:
-        _llm = ChatOllama(
-            model=OLLAMA_MODEL,
-            base_url=OLLAMA_CLOUD_URL,
-            client_kwargs={"headers": {"Authorization": f"Bearer {os.environ['OLLAMA_API_KEY']}"}},
+        _llm = ChatOpenAI(
+            model=os.environ["AZURE_OPENAI_DEPLOYMENT"],
+            base_url=os.environ["AZURE_OPENAI_ENDPOINT"],
+            api_key=os.environ["AZURE_OPENAI_API_KEY"],
         )
     return _llm
 

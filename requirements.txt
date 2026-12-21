@@ -6,15 +6,15 @@ chromadb==1.5.9
 # now imported directly too.
 numpy==2.5.2
 
-# Embeddings + local LLM (via Ollama)
+# Embeddings (local) + chat LLM (Azure OpenAI)
 langchain-huggingface==1.2.2
-langchain-ollama==1.1.0
+langchain-openai==1.7.2
 sentence-transformers==5.6.0
 
 # Pipeline orchestration
 langgraph==1.2.6
 
-# .env loading (Ollama Cloud / LangSmith credentials) + tracing
+# .env loading (Azure OpenAI / LangSmith credentials) + tracing
 python-dotenv==1.2.2
 langsmith==0.10.10
 
