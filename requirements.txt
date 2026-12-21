@@ -24,6 +24,9 @@ arize-phoenix-otel==0.17.3
 arize-phoenix-evals==5.0.0
 openinference-instrumentation-langchain==0.1.93
 
+# Reading question sets (.xlsx) for eval runs
+openpyxl==3.1.5
+
 # Note: installing the packages above will also pull in "torch" as a
 # transitive dependency (needed by sentence-transformers). It's a large
 # download (~1-2 GB) - this is expected, not an error.

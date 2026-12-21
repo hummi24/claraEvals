@@ -33,6 +33,8 @@ Usage:
     python retrieval.py
 """
 
+import hashlib
+import json
 import os
 import re
 import sys
@@ -45,6 +47,15 @@ from dotenv import load_dotenv
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_openai import ChatOpenAI
 from langgraph.graph import END, START, StateGraph
+from opentelemetry import trace
+from openinference.instrumentation import get_attributes_from_context, using_prompt_template
+from openinference.semconv.trace import (
+    DocumentAttributes,
+    OpenInferenceSpanKindValues,
+    SpanAttributes,
+)
+
+tracer = trace.get_tracer(__name__)
 
 # Loads .env into os.environ if present (AZURE_OPENAI_*, LANGSMITH_* vars).
 # LangSmith tracing itself needs no code beyond this: once LANGSMITH_TRACING,
@@ -139,6 +150,27 @@ _all_chunks = None
 _llm = None
 _centroid_collection = None
 _document_centroids = None
+
+
+def _set_context_attributes(span) -> None:
+    for key, value in get_attributes_from_context():
+        span.set_attribute(key, value)
+
+
+def _set_retrieval_document(span, index, doc_id, content, score, metadata) -> None:
+    prefix = f"{SpanAttributes.RETRIEVAL_DOCUMENTS}.{index}"
+    span.set_attribute(f"{prefix}.{DocumentAttributes.DOCUMENT_ID}", str(doc_id))
+    span.set_attribute(f"{prefix}.{DocumentAttributes.DOCUMENT_CONTENT}", content)
+    span.set_attribute(f"{prefix}.{DocumentAttributes.DOCUMENT_SCORE}", score)
+    span.set_attribute(
+        f"{prefix}.{DocumentAttributes.DOCUMENT_METADATA}",
+        json.dumps(metadata, ensure_ascii=False),
+    )
+
+
+def _prompt_version(template: str) -> str:
+    return hashlib.sha256(template.encode("utf-8")).hexdigest()[:8]
+
 
 def get_embedder() -> HuggingFaceEmbeddings:
     global _embedder
@@ -260,7 +292,16 @@ def query_planner_node(state: ChatState) -> dict:
 
     messages.append({"role": "user", "content": user_content})
 
-    response = get_llm().invoke(messages)
+    with using_prompt_template(
+        template=QUERY_PLANNER_SYSTEM_PROMPT,
+        version=_prompt_version(QUERY_PLANNER_SYSTEM_PROMPT),
+        variables={
+            "question": query,
+            "tried_queries": tried_queries,
+            "grader_feedback": grader_feedback,
+        },
+    ):
+        response = get_llm().invoke(messages)
 
     # One planned query per non-empty line, stripped of stray bullets/numbering
     # the model might add despite being asked not to.
@@ -305,11 +346,35 @@ def retriever_node(state: ChatState) -> dict:
     semantic_chunks = {}
     best_distance = None
     for search_query in state["search_queries"]:
-        query_embedding = embedder.embed_query(search_query)
-        semantic_results = collection.query(
-            query_embeddings=[query_embedding],
-            n_results=SEMANTIC_TOP_K,
-        )
+        with tracer.start_as_current_span("semantic_search") as span:
+            _set_context_attributes(span)
+            span.set_attribute(SpanAttributes.OPENINFERENCE_SPAN_KIND, OpenInferenceSpanKindValues.RETRIEVER.value)
+            span.set_attribute(SpanAttributes.INPUT_VALUE, search_query)
+            query_embedding = embedder.embed_query(search_query)
+            semantic_results = collection.query(
+                query_embeddings=[query_embedding],
+                n_results=SEMANTIC_TOP_K,
+            )
+
+            for index, (doc_id, text, metadata, distance) in enumerate(zip(
+                semantic_results["ids"][0],
+                semantic_results["documents"][0],
+                semantic_results["metadatas"][0],
+                semantic_results["distances"][0],
+            )):
+                _set_retrieval_document(
+                    span,
+                    index,
+                    doc_id,
+                    text,
+                    float(distance),
+                    {
+                        "source": metadata.get("source", "unknown"),
+                        "page": metadata.get("page", -1),
+                        "found_by": "semantic",
+                        "score_meaning": "squared L2 distance, lower = more similar",
+                    },
+                )
 
         for doc_id, text, metadata, distance in zip(
             semantic_results["ids"][0],
@@ -340,26 +405,44 @@ def retriever_node(state: ChatState) -> dict:
     # regardless of where it sits in the collection. Intentionally simple
     # (no stemming, no term weighting) - good enough as a first pass, and it
     # catches exact terms semantic search can miss.
-    all_chunks = get_all_chunks()
-    query_words = {w.lower() for w in query.split() if len(w) > 2}
+    with tracer.start_as_current_span("keyword_search") as span:
+        _set_context_attributes(span)
+        span.set_attribute(SpanAttributes.OPENINFERENCE_SPAN_KIND, OpenInferenceSpanKindValues.RETRIEVER.value)
+        span.set_attribute(SpanAttributes.INPUT_VALUE, query)
+        all_chunks = get_all_chunks()
+        query_words = {w.lower() for w in query.split() if len(w) > 2}
 
-    scored_keyword_chunks = []
-    for doc_id, text, metadata in zip(
-        all_chunks["ids"], all_chunks["documents"], all_chunks["metadatas"]
-    ):
-        text_lower = text.lower()
-        match_count = sum(1 for word in query_words if word in text_lower)
-        if match_count > 0:
-            scored_keyword_chunks.append((match_count, {
-                "id": doc_id,
-                "text": text,
-                "source": metadata.get("source", "unknown"),
-                "page": metadata.get("page", -1),
-                "found_by": "keyword",
-            }))
+        scored_keyword_chunks = []
+        for doc_id, text, metadata in zip(
+            all_chunks["ids"], all_chunks["documents"], all_chunks["metadatas"]
+        ):
+            text_lower = text.lower()
+            match_count = sum(1 for word in query_words if word in text_lower)
+            if match_count > 0:
+                scored_keyword_chunks.append((match_count, {
+                    "id": doc_id,
+                    "text": text,
+                    "source": metadata.get("source", "unknown"),
+                    "page": metadata.get("page", -1),
+                    "found_by": "keyword",
+                }))
 
-    scored_keyword_chunks.sort(key=lambda pair: pair[0], reverse=True)
-    keyword_chunks = [chunk for _, chunk in scored_keyword_chunks[:KEYWORD_TOP_K]]
+        scored_keyword_chunks.sort(key=lambda pair: pair[0], reverse=True)
+        keyword_chunks = [chunk for _, chunk in scored_keyword_chunks[:KEYWORD_TOP_K]]
+        for index, (match_count, chunk) in enumerate(scored_keyword_chunks[:KEYWORD_TOP_K]):
+            _set_retrieval_document(
+                span,
+                index,
+                chunk["id"],
+                chunk["text"],
+                match_count,
+                {
+                    "source": chunk["source"],
+                    "page": chunk["page"],
+                    "found_by": "keyword",
+                    "score_meaning": "number of distinct query words matched",
+                },
+            )
 
     # --- combine both result sets, skipping duplicate chunk ids ---
     combined = dict(semantic_chunks)
@@ -377,9 +460,24 @@ def retriever_node(state: ChatState) -> dict:
 # Answer Generator LLM call on what was found.
 
 def route_after_retrieval(state: ChatState) -> str:
-    if state["best_distance"] is None or state["best_distance"] > SCOPE_DISTANCE_THRESHOLD:
-        return "out_of_scope_response"
-    return "in_scope"
+    with tracer.start_as_current_span("scope_check") as span:
+        _set_context_attributes(span)
+        span.set_attribute(SpanAttributes.OPENINFERENCE_SPAN_KIND, OpenInferenceSpanKindValues.CHAIN.value)
+        span.set_attribute(
+            SpanAttributes.INPUT_VALUE,
+            json.dumps(
+                {
+                    "best_distance": state["best_distance"],
+                    "threshold": SCOPE_DISTANCE_THRESHOLD,
+                },
+                ensure_ascii=False,
+            ),
+        )
+        if state["best_distance"] is None or state["best_distance"] > SCOPE_DISTANCE_THRESHOLD:
+            span.set_attribute(SpanAttributes.OUTPUT_VALUE, "out_of_scope_response")
+            return "out_of_scope_response"
+        span.set_attribute(SpanAttributes.OUTPUT_VALUE, "in_scope")
+        return "in_scope"
 
 
 # --- 3c. Node: Out of Scope Response --------------------------------------------
@@ -452,10 +550,15 @@ def retrieval_grader_node(state: ChatState) -> dict:
     )
     user_prompt = f"Question: {state['query']}\n\nRetrieved excerpts:\n{excerpts}"
 
-    response = get_llm().invoke([
-        {"role": "system", "content": RETRIEVAL_GRADER_SYSTEM_PROMPT},
-        {"role": "user", "content": user_prompt},
-    ])
+    with using_prompt_template(
+        template=RETRIEVAL_GRADER_SYSTEM_PROMPT,
+        version=_prompt_version(RETRIEVAL_GRADER_SYSTEM_PROMPT),
+        variables={"question": state["query"], "excerpts": excerpts},
+    ):
+        response = get_llm().invoke([
+            {"role": "system", "content": RETRIEVAL_GRADER_SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ])
 
     match = GOOD_PATTERN.search(response.content)
     good = bool(match) and match.group(1).lower() == "yes"
@@ -477,11 +580,28 @@ def retrieval_grader_node(state: ChatState) -> dict:
 # below) be the fallback, rather than looping forever.
 
 def route_after_retrieval_grade(state: ChatState) -> str:
-    if state["retrieval_good"]:
-        return "good"
-    if state["retrieval_attempts"] >= MAX_RETRIEVAL_RETRIES:
-        return "good"
-    return "retry"
+    with tracer.start_as_current_span("retry_decision") as span:
+        _set_context_attributes(span)
+        span.set_attribute(SpanAttributes.OPENINFERENCE_SPAN_KIND, OpenInferenceSpanKindValues.CHAIN.value)
+        span.set_attribute(
+            SpanAttributes.INPUT_VALUE,
+            json.dumps(
+                {
+                    "retrieval_good": state["retrieval_good"],
+                    "retrieval_attempts": state["retrieval_attempts"],
+                    "max_retries": MAX_RETRIEVAL_RETRIES,
+                },
+                ensure_ascii=False,
+            ),
+        )
+        if state["retrieval_good"]:
+            span.set_attribute(SpanAttributes.OUTPUT_VALUE, "good")
+            return "good"
+        if state["retrieval_attempts"] >= MAX_RETRIEVAL_RETRIES:
+            span.set_attribute(SpanAttributes.OUTPUT_VALUE, "good")
+            return "good"
+        span.set_attribute(SpanAttributes.OUTPUT_VALUE, "retry")
+        return "retry"
 
 
 # --- 4. Node 3: Answer Generator ----------------------------------------------
@@ -583,7 +703,12 @@ def answer_generator_node(state: ChatState) -> dict:
     messages.extend(state.get("chat_history", []))
     messages.append({"role": "user", "content": user_prompt})
 
-    response = get_llm().invoke(messages)
+    with using_prompt_template(
+        template=ANSWER_SYSTEM_PROMPT,
+        version=_prompt_version(ANSWER_SYSTEM_PROMPT),
+        variables={"question": state["query"], "excerpts": excerpts},
+    ):
+        response = get_llm().invoke(messages)
     answer = INLINE_CITATION_PATTERN.sub("", response.content)
     answer = DUPLICATE_CITATION_PATTERN.sub(r"\1", answer)
 
@@ -657,7 +782,25 @@ def suggest_related_policies(cited_sources: list[str]) -> list[tuple[str, float]
 
 def policy_dependency_mapper_node(state: ChatState) -> dict:
     cited_sources = sorted({entry["source"] for entry in state["used_sources"]})
-    suggestions = suggest_related_policies(cited_sources)
+    with tracer.start_as_current_span("related_policies") as span:
+        _set_context_attributes(span)
+        span.set_attribute(SpanAttributes.OPENINFERENCE_SPAN_KIND, OpenInferenceSpanKindValues.RETRIEVER.value)
+        span.set_attribute(
+            SpanAttributes.INPUT_VALUE,
+            json.dumps(cited_sources, ensure_ascii=False),
+        )
+        suggestions = suggest_related_policies(cited_sources)
+        for index, (source, score) in enumerate(suggestions):
+            _set_retrieval_document(
+                span,
+                index,
+                source,
+                source,
+                float(score),
+                {
+                    "score_meaning": "sum of cosine similarities to cited documents' centroids, higher = more related",
+                },
+            )
     return {"related_policies": [source for source, _score in suggestions]}
 
 
