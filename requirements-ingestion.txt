@@ -1,0 +1,4 @@
+-r requirements.txt
+
+# Only needed to re-run ingestion.py (rebuild chroma_db).
+docling==2.111.0

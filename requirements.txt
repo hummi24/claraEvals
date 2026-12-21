@@ -6,9 +6,6 @@ chromadb==1.5.9
 # now imported directly too.
 numpy==2.5.2
 
-# PDF parsing + chunking
-docling==2.111.0
-
 # Embeddings + local LLM (via Ollama)
 langchain-huggingface==1.2.2
 langchain-ollama==1.1.0
@@ -17,28 +14,15 @@ sentence-transformers==5.6.0
 # Pipeline orchestration
 langgraph==1.2.6
 
-# Chat GUI (gui.py)
-streamlit==1.58.0
-
-# API backend for the React frontend (server.py)
-fastapi==0.141.1
-uvicorn==0.52.3
-
-# Manager dashboard persistence (db.py): Turso, via its HTTP API directly
-# (urllib, stdlib) - no extra package needed. See db.py for why the
-# official libsql/libsql_client clients were dropped in favor of this.
-
 # .env loading (Ollama Cloud / LangSmith credentials) + tracing
 python-dotenv==1.2.2
 langsmith==0.10.10
 
-# Excel ingestion report (generate_report.py)
-pandas==3.0.3
-openpyxl==3.1.5
-
-# Baseline cost/quality analysis (baseline.py, analysis.ipynb)
-matplotlib==3.11.1
-ipykernel==7.3.0
+# Evaluation + tracing (Arize Phoenix)
+arize-phoenix==23.0.0
+arize-phoenix-otel==0.17.3
+arize-phoenix-evals==5.0.0
+openinference-instrumentation-langchain==0.1.93
 
 # Note: installing the packages above will also pull in "torch" as a
 # transitive dependency (needed by sentence-transformers). It's a large
